@@ -188,7 +188,7 @@ def normalize_amount(val):
 
 
 def parse_type_amount_cc(text, filename):
-    """Credit card CSV with columns: Transaction Date, Description, Type, Amount.
+    """Legacy credit card CSV: Transaction Date, Description, Type, Amount.
     Type is 'Posted' or 'PENDING'. Charges are positive, payments negative,
     so signs are flipped for MoneyGrit. Pending rows and $0.00 rows are skipped
     (pending rows reappear later as posted with a different date and description,
@@ -688,7 +688,7 @@ FORMAT_LABELS = {
     'capital-one':    ('Capital One',         'chase'),
     'discover':       ('Discover',            'chase'),
     'wells-fargo':    ('Wells Fargo',         'wells'),
-    'type-amount-cc': ('Credit Card',         'chase'),
+    'type-amount-cc': ('Legacy',              'chase'),
     'unknown':        ('Unknown Format',      'unknown'),
 }
 
