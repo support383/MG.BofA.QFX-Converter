@@ -123,6 +123,7 @@ def detect_format(filename, content_bytes):
         return 'unknown', None
 
     first_lines = text[:500]
+    header_line = first_lines.lstrip('﻿').replace('\r', '\n').split('\n')[0].strip().replace('"', '')
 
     if ';' in first_lines and 'ID;Status;Direction' in first_lines:
         return 'wise', text
@@ -142,6 +143,8 @@ def detect_format(filename, content_bytes):
         return 'navy-federal', text
     if 'Current balance' in first_lines and 'Status' in first_lines and 'Type' in first_lines:
         return 'sofi', text
+    if header_line.replace(' ', '').lower() == 'transactiondate,description,type,amount':
+        return 'type-amount-cc', text
     if 'Running Bal' in first_lines or ('Date,Description,Amount' in first_lines.replace(' ', '')):
         return 'bofa-checking', text
     if 'Date' in first_lines and 'Amount' in first_lines:
@@ -181,7 +184,46 @@ def parse_date(s, formats=None):
 
 
 def normalize_amount(val):
-    return float(str(val).replace(',', '').strip())
+    return float(str(val).replace(',', '').replace('$', '').strip())
+
+
+def parse_type_amount_cc(text, filename):
+    """Credit card CSV with columns: Transaction Date, Description, Type, Amount.
+    Type is 'Posted' or 'PENDING'. Charges are positive, payments negative,
+    so signs are flipped for MoneyGrit. Pending rows and $0.00 rows are skipped
+    (pending rows reappear later as posted with a different date and description,
+    which would create duplicates)."""
+    rows = []
+    import csv
+    lines = text.lstrip('﻿').replace('\r\n', '\n').replace('\r', '\n').split('\n')
+    reader = csv.DictReader(lines)
+    for row in reader:
+        row = {(k or '').strip(): (v or '') for k, v in row.items()}
+        date_str = row.get('Transaction Date', '').strip()
+        desc     = row.get('Description', '').strip()
+        amt_str  = row.get('Amount', '').strip()
+        status   = row.get('Type', '').strip().lower()
+
+        if status and status != 'posted':
+            continue
+        if not date_str or not amt_str or not desc:
+            continue
+        try:
+            date_obj = parse_date(date_str)
+            amount   = -normalize_amount(amt_str)
+            if amount == 0:
+                continue
+            fitid = make_fitid_hash(date_obj.strftime('%Y%m%d'), amount, desc)
+            rows.append({
+                'date':        date_obj,
+                'amount':      amount,
+                'description': desc,
+                'fitid':       fitid,
+                'memo':        ''
+            })
+        except:
+            continue
+    return rows
 
 
 def parse_navy_federal(text, filename):
@@ -634,32 +676,34 @@ def build_qfx(transactions, account_id="UNKNOWN", bank_id="000000000", currency=
 # ── Format Labels & Parser Registry ──────────────────────────────────────────
 
 FORMAT_LABELS = {
-    'navy-federal':  ('Navy Federal',        'navy'),
-    'sofi':          ('SoFi',                'sofi'),
-    'bofa-cc':       ('BofA Credit Card',    'bofa-cc'),
-    'bofa-checking': ('BofA Checking',       'bofa-chk'),
-    'bofa-business': ('BofA Business Card',  'bofa-chk'),
-    'chase':         ('Chase',               'chase'),
-    'bilt':          ('BILT Rewards',        'bilt'),
-    'wise':          ('Wise',                'wise'),
-    'generic':       ('Generic CSV',         'unknown'),
-    'capital-one':   ('Capital One',         'chase'),
-    'discover':      ('Discover',            'chase'),
-    'wells-fargo':   ('Wells Fargo',         'wells'),
-    'unknown':       ('Unknown Format',      'unknown'),
+    'navy-federal':   ('Navy Federal',        'navy'),
+    'sofi':           ('SoFi',                'sofi'),
+    'bofa-cc':        ('BofA Credit Card',    'bofa-cc'),
+    'bofa-checking':  ('BofA Checking',       'bofa-chk'),
+    'bofa-business':  ('BofA Business Card',  'bofa-chk'),
+    'chase':          ('Chase',               'chase'),
+    'bilt':           ('BILT Rewards',        'bilt'),
+    'wise':           ('Wise',                'wise'),
+    'generic':        ('Generic CSV',         'unknown'),
+    'capital-one':    ('Capital One',         'chase'),
+    'discover':       ('Discover',            'chase'),
+    'wells-fargo':    ('Wells Fargo',         'wells'),
+    'type-amount-cc': ('Credit Card',         'chase'),
+    'unknown':        ('Unknown Format',      'unknown'),
 }
 
 PARSERS = {
-    'navy-federal':  parse_navy_federal,
-    'sofi':          parse_sofi,
-    'bofa-cc':       parse_bofa_cc,
-    'bofa-checking': parse_bofa_checking,
-    'bofa-business': parse_bofa_business,
-    'chase':         parse_chase,
-    'bilt':          parse_bilt,
-    'capital-one':   parse_capital_one,
-    'discover':      parse_discover,
-    'wells-fargo':   parse_wells_fargo,
+    'navy-federal':   parse_navy_federal,
+    'sofi':           parse_sofi,
+    'bofa-cc':        parse_bofa_cc,
+    'bofa-checking':  parse_bofa_checking,
+    'bofa-business':  parse_bofa_business,
+    'chase':          parse_chase,
+    'bilt':           parse_bilt,
+    'capital-one':    parse_capital_one,
+    'discover':       parse_discover,
+    'wells-fargo':    parse_wells_fargo,
+    'type-amount-cc': parse_type_amount_cc,
 }
 
 
@@ -735,6 +779,12 @@ if uploaded:
 
         if fmt == 'unknown':
             st.error(f"⚠ Could not detect the format of {uploaded.name}. Please contact support@moneygrit.com.")
+        elif fmt != 'wise' and fmt not in PARSERS:
+            st.error(
+                f"⚠ We don't support this bank's file layout yet ({uploaded.name}). "
+                f"Please email support@moneygrit.com, tell us which bank it's from, "
+                f"and we'll add it."
+            )
         else:
             try:
                 txns = parse_wise(text, uploaded.name, use_source_amount=wise_use_source) \
