@@ -125,6 +125,17 @@ def detect_format(filename, content_bytes):
     first_lines = text[:500]
     header_line = first_lines.lstrip('﻿').replace('\r', '\n').split('\n')[0].strip().replace('"', '')
 
+    macys_lines = [l for l in text.lstrip('\ufeff').replace('\r', '').split('\n')[:5] if l.strip()]
+    if macys_lines and all(l.count('\t') == 3 for l in macys_lines):
+        try:
+            for l in macys_lines:
+                f = l.split('\t')
+                datetime.strptime(f[0].strip(), '%m/%d/%Y')
+                float(f[1].replace('$', '').replace(',', '').strip())
+            return 'macys', text
+        except:
+            pass
+
     if ';' in first_lines and 'ID;Status;Direction' in first_lines:
         return 'wise', text
     if 'CardHolder Name' in first_lines and 'Reference ID' in first_lines:
@@ -230,6 +241,36 @@ def parse_type_amount_cc(text, filename):
                 'description': desc,
                 'fitid':       fitid,
                 'memo':        ''
+            })
+        except:
+            continue
+    return rows
+
+
+def parse_macys(text, filename):
+    """Macy's credit card export: tab-separated, no header row:
+    Date, Amount ($), Description, Category.
+    Charges are positive, payments negative, so signs are flipped for MoneyGrit.
+    $0.00 rows are skipped."""
+    rows = []
+    for line in text.lstrip('\ufeff').replace('\r', '').split('\n'):
+        f = line.split('\t')
+        if len(f) < 3:
+            continue
+        try:
+            date_obj = parse_date(f[0].strip())
+            amount   = -normalize_amount(f[1])
+            desc     = re.sub(r'\s+', ' ', f[2]).strip()
+            memo     = f[3].strip() if len(f) > 3 else ''
+            if not desc or amount == 0:
+                continue
+            fitid = make_fitid_hash(date_obj.strftime('%Y%m%d'), amount, desc)
+            rows.append({
+                'date':        date_obj,
+                'amount':      amount,
+                'description': desc,
+                'fitid':       fitid,
+                'memo':        memo
             })
         except:
             continue
@@ -736,6 +777,7 @@ FORMAT_LABELS = {
     'wells-fargo':    ('Wells Fargo',         'wells'),
     'type-amount-cc': ('Legacy',              'chase'),
     'premier':        ('Premier',             'chase'),
+    'macys':          ("Macy's",              'chase'),
     'unknown':        ('Unknown Format',      'unknown'),
 }
 
@@ -752,6 +794,7 @@ PARSERS = {
     'wells-fargo':    parse_wells_fargo,
     'type-amount-cc': parse_type_amount_cc,
     'premier':        parse_premier,
+    'macys':          parse_macys,
 }
 
 
