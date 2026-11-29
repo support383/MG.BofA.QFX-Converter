@@ -152,6 +152,16 @@ def detect_format(filename, content_bytes):
 
     import csv as _csv, io as _io
     try:
+        premier_rows = [r for r in list(_csv.reader(_io.StringIO(text.lstrip('\ufeff'))))[:5] if r]
+        if premier_rows and all(len(r) == 4 for r in premier_rows):
+            from datetime import datetime as _dt
+            for r in premier_rows:
+                _dt.strptime(r[0].strip(), '%m/%d/%Y')
+                float(r[2].strip())
+            return 'premier', text
+    except:
+        pass
+    try:
         sample_rows = list(_csv.reader(_io.StringIO(text)))[:3]
         if all(len(r) == 5 and r[2].strip() in ('*', '') for r in sample_rows if r):
             try:
@@ -214,6 +224,42 @@ def parse_type_amount_cc(text, filename):
             if amount == 0:
                 continue
             fitid = make_fitid_hash(date_obj.strftime('%Y%m%d'), amount, desc)
+            rows.append({
+                'date':        date_obj,
+                'amount':      amount,
+                'description': desc,
+                'fitid':       fitid,
+                'memo':        ''
+            })
+        except:
+            continue
+    return rows
+
+
+def parse_premier(text, filename):
+    """First PREMIER Bank credit card CSV, no header row:
+    Date, Reference Number, Amount, Description.
+    Charges are positive, payments negative, so signs are flipped for MoneyGrit.
+    $0.00 rows are skipped. Reference Number is used as the FITID when present;
+    rows without one (interest, late fees) fall back to the hash."""
+    rows = []
+    import csv
+    reader = csv.reader(text.lstrip('\ufeff').splitlines())
+    for row in reader:
+        if len(row) < 4:
+            continue
+        try:
+            date_obj = parse_date(row[0].strip())
+            ref      = row[1].strip()
+            amount   = -normalize_amount(row[2])
+            desc     = re.sub(r'\s+', ' ', row[3]).strip()
+            desc     = re.sub(r' D$', '', desc)
+            if not desc or amount == 0:
+                continue
+            if ref and len(ref) > 5:
+                fitid = ref[:22]
+            else:
+                fitid = make_fitid_hash(date_obj.strftime('%Y%m%d'), amount, desc)
             rows.append({
                 'date':        date_obj,
                 'amount':      amount,
@@ -689,6 +735,7 @@ FORMAT_LABELS = {
     'discover':       ('Discover',            'chase'),
     'wells-fargo':    ('Wells Fargo',         'wells'),
     'type-amount-cc': ('Legacy',              'chase'),
+    'premier':        ('Premier',             'chase'),
     'unknown':        ('Unknown Format',      'unknown'),
 }
 
@@ -704,6 +751,7 @@ PARSERS = {
     'discover':       parse_discover,
     'wells-fargo':    parse_wells_fargo,
     'type-amount-cc': parse_type_amount_cc,
+    'premier':        parse_premier,
 }
 
 
