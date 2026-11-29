@@ -717,6 +717,80 @@ def parse_wells_fargo(text, filename):
     return rows
 
 
+# ── PDF Statements ────────────────────────────────────────────────────────────
+
+def pdf_to_text(content_bytes):
+    import pdfplumber
+    with pdfplumber.open(io.BytesIO(content_bytes)) as pdf:
+        return '\n'.join((page.extract_text() or '') for page in pdf.pages)
+
+
+def _money(s):
+    return float(s.replace('$', '').replace(',', '').strip())
+
+
+def parse_credit_one_pdf(text):
+    """Credit One Bank credit card PDF statement.
+    Transaction lines look like:
+      [Reference Number] MM/DD MM/DD Description Amount
+    Dates have no year, so the year comes from the statement period
+    (a December transaction on a January statement gets the prior year).
+    Charges are positive, payments negative, so signs are flipped for MoneyGrit.
+    Returns (rows, check) where check compares the transactions found against
+    Previous Balance minus New Balance."""
+    period = re.search(
+        r'([A-Z][a-z]+ \d{1,2}, \d{4}) to ([A-Z][a-z]+ \d{1,2}, \d{4})', text)
+    if not period:
+        raise ValueError("Could not find the statement period in this PDF")
+    close_date = datetime.strptime(period.group(2), '%B %d, %Y')
+
+    line_re = re.compile(
+        r'^(?:([A-Z0-9]{10,})\s+)?(\d{2})/(\d{2})\s+\d{2}/\d{2}\s+(.+?)\s+(-?\$?[\d,]+\.\d{2})$')
+
+    rows = []
+    for line in text.split('\n'):
+        m = line_re.match(line.strip())
+        if not m:
+            continue
+        ref, mm, dd, desc, amt = m.groups()
+        month, day = int(mm), int(dd)
+        year = close_date.year - 1 if month > close_date.month else close_date.year
+        try:
+            date_obj = datetime(year, month, day)
+        except ValueError:
+            continue
+        amount = -_money(amt)
+        desc = re.sub(r'\s+', ' ', desc).strip()
+        if amount == 0 or not desc:
+            continue
+        if ref and len(ref) > 5:
+            fitid = ref[:22]
+        else:
+            fitid = make_fitid_hash(date_obj.strftime('%Y%m%d'), amount, desc)
+        rows.append({
+            'date':        date_obj,
+            'amount':      amount,
+            'description': desc,
+            'fitid':       fitid,
+            'memo':        ''
+        })
+
+    check = None
+    prev_m = re.search(r'Previous Balance\s+\$?([\d,]+\.\d{2})', text)
+    new_m  = re.search(r'New Balance\s+\$?([\d,]+\.\d{2})', text)
+    if prev_m and new_m:
+        expected = round(_money(prev_m.group(1)) - _money(new_m.group(1)), 2)
+        found    = round(sum(r['amount'] for r in rows), 2)
+        check = (expected, found)
+    return rows, check
+
+
+PDF_PARSERS = [
+    # (text that identifies the bank, format key, parser)
+    ('CREDIT ONE BANK', 'credit-one-pdf', parse_credit_one_pdf),
+]
+
+
 # ── QFX Builder ───────────────────────────────────────────────────────────────
 
 def build_qfx(transactions, account_id="UNKNOWN", bank_id="000000000", currency="USD"):
@@ -778,6 +852,7 @@ FORMAT_LABELS = {
     'type-amount-cc': ('Legacy',              'chase'),
     'premier':        ('Premier',             'chase'),
     'macys':          ("Macy's",              'chase'),
+    'credit-one-pdf': ('Credit One PDF',      'chase'),
     'unknown':        ('Unknown Format',      'unknown'),
 }
 
@@ -840,8 +915,8 @@ st.markdown("Upload your bank CSV or Excel export to convert it to QFX format fo
 st.markdown("---")
 
 uploaded = st.file_uploader(
-    "Upload a CSV/Excel or RBC QFX file",
-    type=['csv', 'CSV', 'xls', 'xlsx', 'qfx', 'QFX'],
+    "Upload a CSV/Excel file, an RBC QFX file, or a Credit One PDF statement",
+    type=['csv', 'CSV', 'xls', 'xlsx', 'qfx', 'QFX', 'pdf', 'PDF'],
     accept_multiple_files=False
 )
 
@@ -864,6 +939,66 @@ if uploaded:
                 file_name=out_name,
                 mime='application/x-ofx'
             )
+    elif uploaded.name.lower().endswith('.pdf'):
+        try:
+            pdf_text = pdf_to_text(content_bytes)
+        except Exception:
+            pdf_text = ''
+        if not pdf_text.strip():
+            st.error(
+                f"⚠ We couldn't read any text in {uploaded.name}. If it's a scanned or "
+                f"photographed statement, please download the statement directly from "
+                f"your bank's website, or use a CSV download instead."
+            )
+        else:
+            match = next(((key, fn) for marker, key, fn in PDF_PARSERS
+                          if marker in pdf_text.upper()), None)
+            if not match:
+                st.error(
+                    f"⚠ We can't read PDF statements from this bank yet ({uploaded.name}). "
+                    f"Please download a CSV from your bank instead, or email "
+                    f"support@moneygrit.com and tell us which bank it's from."
+                )
+            else:
+                fmt, parser = match
+                label, _ = FORMAT_LABELS.get(fmt, ('PDF', 'unknown'))
+                try:
+                    txns, check = parser(pdf_text)
+                    if not txns:
+                        st.error(f"⚠ No transactions found in {uploaded.name}.")
+                    else:
+                        st.markdown(
+                            f'<div class="result-row"><span><span class="format-badge">{label}</span>{uploaded.name}</span>'
+                            f'<span class="txn-count">{len(txns)} transactions found</span></div>',
+                            unsafe_allow_html=True)
+                        if check:
+                            expected, found = check
+                            if abs(expected - found) < 0.005:
+                                st.success("✓ Transactions match the statement's starting and ending balances.")
+                            else:
+                                st.warning(
+                                    f"⚠ The transactions found don't add up to the statement's balance change "
+                                    f"(expected {expected:+.2f}, found {found:+.2f}). Some lines may have been "
+                                    f"missed. Please check the preview before importing, or email "
+                                    f"support@moneygrit.com."
+                                )
+                        with st.expander("Preview transactions", expanded=False):
+                            preview_df = pd.DataFrame([{
+                                'Date':        t['date'].strftime('%Y-%m-%d'),
+                                'Description': t['description'],
+                                'Amount':      f"{t['amount']:+.2f}",
+                            } for t in sorted(txns, key=lambda x: x['date'], reverse=True)[:50]])
+                            st.dataframe(preview_df, use_container_width=True, hide_index=True)
+                        qfx_content = build_qfx(txns, account_id="IMPORT", currency=currency)
+                        out_name = os.path.splitext(uploaded.name)[0] + ".qfx"
+                        st.download_button(
+                            label=f"⬇  Download {out_name}",
+                            data=qfx_content.encode('utf-8'),
+                            file_name=out_name,
+                            mime='application/x-ofx'
+                        )
+                except Exception as e:
+                    st.error(f"Error converting {uploaded.name}: {e}")
     else:
         fmt, text = detect_format(uploaded.name, content_bytes)
         label, badge_cls = FORMAT_LABELS.get(fmt, ('Unknown', 'unknown'))
